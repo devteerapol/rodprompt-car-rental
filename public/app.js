@@ -690,7 +690,7 @@ async function pageProfile() {
       ${me.license_status === 'pending' ? `<div class="msg warn mb">${L('แอดมินกำลังตรวจสอบ ปกติไม่เกิน 1 ชั่วโมง', 'Under review, usually within an hour')}</div>` : ''}
       ${me.has_license ? `<img class="license-img mb" src="/api/files/license/${me.id}?t=${Date.now()}" alt="${L('รูปใบขับขี่ของคุณ', 'Your licence')}">` : ''}
       ${me.license_status === 'approved' ? `<p class="text-2 small" style="margin:0">${L('ยืนยันแล้ว จองรถได้ทันที', 'Verified. You can book right away.')}</p>` : `
-      <div class="field"><label for="p-l">${L('รูปใบขับขี่ JPG หรือ PNG ไม่เกิน 5MB', 'Licence photo, JPG or PNG up to 5MB')}</label><input id="p-l" type="file" name="license" accept="image/jpeg,image/png,image/webp" required></div>
+      <div class="field"><label for="p-l">${L('รูปใบขับขี่ JPG หรือ PNG ไม่เกิน 4MB', 'Licence photo, JPG or PNG up to 4MB')}</label><input id="p-l" type="file" name="license" accept="image/jpeg,image/png,image/webp" required></div>
       <button class="btn">${L('ส่งตรวจสอบ', 'Submit for review')}</button>`}
     </form>` : ''}
   </div>`;
@@ -877,7 +877,7 @@ async function pageCarForm(params, id) {
       <div class="field"><label for="c-tr">${L('เกียร์', 'Gearbox')}</label><select id="c-tr" name="transmission">${opts(TRANS, c.transmission)}</select></div>
       <div class="field"><label for="c-f">${L('เชื้อเพลิง', 'Fuel')}</label><select id="c-f" name="fuel">${opts(FUELS, c.fuel)}</select></div>
     </div>
-    <div class="field"><label for="c-img">${L('รูปรถ JPG หรือ PNG ไม่เกิน 5MB', 'Photo, JPG or PNG up to 5MB')}</label>
+    <div class="field"><label for="c-img">${L('รูปรถ JPG หรือ PNG ไม่เกิน 4MB', 'Photo, JPG or PNG up to 4MB')}</label>
       ${c.image ? `<div class="row mb"><img src="/uploads/cars/${esc(c.image)}" alt="" style="height:88px;border-radius:var(--r-control)"><label class="check"><input type="checkbox" name="remove_image" value="1"> ${L('ลบรูปนี้', 'Remove photo')}</label></div>` : ''}
       <input id="c-img" type="file" name="image" accept="image/jpeg,image/png,image/webp"></div>
     <div class="field"><label for="c-d">${L('รายละเอียด', 'Description')}</label><textarea id="c-d" name="description" placeholder="${L('สภาพรถ อุปกรณ์เสริม เงื่อนไขพิเศษ', 'Condition, extras, house rules')}">${esc(c.description)}</textarea></div>

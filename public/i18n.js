@@ -85,7 +85,7 @@ const ERR_EN = {
   'ไม่รู้จักคำสั่งนี้': 'Unknown action',
   'ไม่สามารถจองรถของตัวเองได้': 'You cannot book your own car',
   'ไม่สามารถยกเลิกการจองในสถานะนี้ได้': 'This booking cannot be cancelled in its current status',
-  'ไฟล์ต้องมีขนาดไม่เกิน 5MB': 'File must be 5MB or smaller',
+  'ไฟล์ต้องมีขนาดไม่เกิน 4MB': 'File must be 4MB or smaller',
   'อัปโหลดไฟล์ไม่สำเร็จ': 'Upload failed',
 };
 export const tErr = (msg) => (lang === 'en' ? ERR_EN[msg] || msg : msg);

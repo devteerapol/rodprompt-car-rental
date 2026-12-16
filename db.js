@@ -1,165 +1,209 @@
-import { DatabaseSync } from 'node:sqlite';
+import mysql from 'mysql2/promise';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hashPassword, verifyPassword, todayStr, addDays } from './util.js';
+import { SEED_CREDITS } from './seed-credits.js';
 
-// บน Render ตั้ง DATA_DIR / UPLOAD_DIR ให้ชี้ไปที่ persistent disk ได้
-const DATA_DIR = process.env.DATA_DIR || path.join(import.meta.dirname, 'data');
-export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(import.meta.dirname, 'uploads');
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// รันในเครื่อง: อ่านค่าการเชื่อมต่อจากไฟล์ .env (บน Vercel ตั้งใน Settings > Environment Variables)
+const ENV_FILE = path.join(import.meta.dirname, '.env');
+if (fs.existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
 
-export const db = new DatabaseSync(path.join(DATA_DIR, 'rentcar.db'));
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-
-// สมาชิก (member) บัญชีเดียวทั้งเช่ารถและปล่อยเช่ารถได้ ; admin แยกต่างหาก
-const usersTable = (name) => `CREATE TABLE IF NOT EXISTS ${name} (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE,
-  phone TEXT NOT NULL DEFAULT '',
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member','admin')),
-  license_file TEXT,
-  license_status TEXT NOT NULL DEFAULT 'none' CHECK (license_status IN ('none','pending','approved','rejected')),
-  license_note TEXT,
-  created_at INTEGER NOT NULL
-);`;
-
-db.exec(`
-${usersTable('users')}
-CREATE TABLE IF NOT EXISTS sessions (
-  token TEXT PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS cars (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_id INTEGER NOT NULL REFERENCES users(id),
-  brand TEXT NOT NULL,
-  model TEXT NOT NULL,
-  year INTEGER,
-  type TEXT NOT NULL,
-  seats INTEGER NOT NULL DEFAULT 5,
-  transmission TEXT NOT NULL DEFAULT 'auto',
-  fuel TEXT NOT NULL DEFAULT 'gasoline',
-  province TEXT NOT NULL,
-  location TEXT NOT NULL DEFAULT '',
-  lat REAL,
-  lng REAL,
-  daily_price INTEGER NOT NULL,
-  monthly_price INTEGER NOT NULL DEFAULT 0,
-  deposit INTEGER NOT NULL DEFAULT 0,
-  instant INTEGER NOT NULL DEFAULT 1,
-  delivery INTEGER NOT NULL DEFAULT 0,
-  delivery_fee INTEGER NOT NULL DEFAULT 0,
-  image TEXT,
-  description TEXT NOT NULL DEFAULT '',
-  active INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bookings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  car_id INTEGER NOT NULL REFERENCES cars(id),
-  renter_id INTEGER NOT NULL REFERENCES users(id),
-  rent_type TEXT NOT NULL CHECK (rent_type IN ('daily','monthly')),
-  start_date TEXT NOT NULL,
-  end_date TEXT NOT NULL,
-  days INTEGER NOT NULL,
-  units INTEGER NOT NULL,
-  unit_price INTEGER NOT NULL,
-  rental_price INTEGER NOT NULL,
-  delivery_fee INTEGER NOT NULL DEFAULT 0,
-  deposit INTEGER NOT NULL DEFAULT 0,
-  commission INTEGER NOT NULL DEFAULT 0,
-  commission_rate REAL NOT NULL DEFAULT 0,
-  total INTEGER NOT NULL,
-  owner_payout INTEGER NOT NULL,
-  pickup_method TEXT NOT NULL DEFAULT 'self',
-  delivery_place TEXT,
-  status TEXT NOT NULL DEFAULT 'awaiting_payment',
-  payment_status TEXT NOT NULL DEFAULT 'unpaid',
-  payment_method TEXT,
-  paid_at INTEGER,
-  deposit_status TEXT NOT NULL DEFAULT 'none',
-  deposit_deducted INTEGER NOT NULL DEFAULT 0,
-  return_note TEXT,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_bookings_car ON bookings(car_id, status, start_date, end_date);
-CREATE TABLE IF NOT EXISTS reviews (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id),
-  car_id INTEGER NOT NULL REFERENCES cars(id),
-  renter_id INTEGER NOT NULL REFERENCES users(id),
-  rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
-  comment TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-INSERT OR IGNORE INTO settings(key, value) VALUES ('commission_rate', '10');
-`);
-
-// ---------- migration: รวมบทบาท renter/owner เป็น member (สร้างตาราง users ใหม่ตามขั้นตอนของ SQLite) ----------
-const usersSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get().sql;
-if (usersSql.includes("'renter'")) {
-  db.exec('PRAGMA foreign_keys = OFF');
-  try {
-    db.exec(`BEGIN;
-      ${usersTable('users_new')}
-      INSERT INTO users_new (id,name,email,phone,password_hash,role,license_file,license_status,license_note,created_at)
-        SELECT id,name,email,phone,password_hash, CASE WHEN role = 'admin' THEN 'admin' ELSE 'member' END,
-               license_file,license_status,license_note,created_at FROM users;
-      DROP TABLE users;
-      ALTER TABLE users_new RENAME TO users;
-      UPDATE users SET license_status = 'approved' WHERE email = 'owner1@example.com' AND license_status = 'none';
-      COMMIT;`);
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  } finally {
-    db.exec('PRAGMA foreign_keys = ON');
+// ---------- การเชื่อมต่อ TiDB ----------
+// ใช้ DATABASE_URL (mysql://user:pass@host:4000/rodprompt) หรือ TIDB_HOST / TIDB_PORT / TIDB_USER / TIDB_PASSWORD / TIDB_DATABASE
+function connectionConfig() {
+  const env = process.env;
+  let cfg;
+  if (env.DATABASE_URL) {
+    const u = new URL(env.DATABASE_URL);
+    cfg = {
+      host: u.hostname, port: Number(u.port) || 4000,
+      user: decodeURIComponent(u.username), password: decodeURIComponent(u.password),
+      database: decodeURIComponent(u.pathname.slice(1)) || undefined,
+    };
+  } else {
+    cfg = { host: env.TIDB_HOST, port: Number(env.TIDB_PORT) || 4000, user: env.TIDB_USER, password: env.TIDB_PASSWORD || '' };
   }
+  if (!cfg.host || !cfg.user) {
+    throw new Error('ยังไม่ได้ตั้งค่าการเชื่อมต่อ TiDB: ตั้ง DATABASE_URL หรือ TIDB_HOST, TIDB_USER, TIDB_PASSWORD (ดู .env.example)');
+  }
+  cfg.database = env.TIDB_DATABASE || cfg.database || 'rodprompt';
+  // TiDB Cloud บังคับใช้ TLS ; ปิดได้ด้วย TIDB_SSL=false (เช่น TiDB ที่รันในเครื่อง)
+  const local = ['localhost', '127.0.0.1', '::1'].includes(cfg.host);
+  const ssl = env.TIDB_SSL ? env.TIDB_SSL !== 'false' : !local;
+  if (ssl) {
+    cfg.ssl = { minVersion: 'TLSv1.2', rejectUnauthorized: true };
+    if (env.TIDB_CA_PATH) cfg.ssl.ca = fs.readFileSync(env.TIDB_CA_PATH);
+  }
+  return cfg;
 }
 
-// ---------- migration: เครดิตรูปรถ ----------
-if (!db.prepare('PRAGMA table_info(cars)').all().some((c) => c.name === 'image_credit')) {
-  db.exec('ALTER TABLE cars ADD COLUMN image_credit TEXT');
-}
+const CONFIG = connectionConfig();
+const pool = mysql.createPool({
+  ...CONFIG,
+  charset: 'utf8mb4',
+  connectionLimit: 5,
+  maxIdle: 2,
+  idleTimeout: 60000,
+  enableKeepAlive: true,
+  decimalNumbers: true, // SUM / AVG คืนค่าเป็นตัวเลข ไม่ใช่ข้อความ
+});
 
-// ---------- บัญชีทดลอง: ชื่อผู้ใช้สั้นๆ รหัสผ่านเดียวกันหมด ----------
-const DEMO_PASSWORD = '123456';
-// ฐานข้อมูลเดิม: เปลี่ยนอีเมลทดลองชุดเก่าเป็นชุดใหม่ และตั้งรหัสผ่านเป็น 123456
-const DEMO_RENAME = {
-  'admin@example.com': 'admin@test.com', 'owner1@example.com': 'host@test.com',
-  'owner2@example.com': 'host2@test.com', 'owner3@example.com': 'host3@test.com',
-  'renter@example.com': 'user@test.com', 'renter2@example.com': 'user2@test.com',
+// ---------- ตัวช่วยเรียกฐานข้อมูล (async ทั้งหมด) ----------
+const wrap = (q) => ({
+  all: async (sql, ...params) => (await q.query(sql, params))[0],
+  get: async (sql, ...params) => (await q.query(sql, params))[0][0],
+  run: async (sql, ...params) => (await q.query(sql, params))[0], // { insertId, affectedRows }
+});
+
+export const db = {
+  ...wrap(pool),
+  /** ทำหลายคำสั่งใน transaction เดียว: await db.tx(async (t) => { await t.get(...); await t.run(...); }) */
+  async tx(fn) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const out = await fn(wrap(conn));
+      await conn.commit();
+      return out;
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      throw e;
+    } finally {
+      conn.release();
+    }
+  },
+  close: () => pool.end(),
 };
-for (const [oldEmail, newEmail] of Object.entries(DEMO_RENAME)) {
-  const exists = db.prepare('SELECT 1 FROM users WHERE email = ?');
-  if (exists.get(oldEmail) && !exists.get(newEmail)) {
-    db.prepare('UPDATE users SET email = ?, password_hash = ? WHERE email = ?').run(newEmail, hashPassword(DEMO_PASSWORD), oldEmail);
-  }
-}
 
-// ---------- ข้อมูลตัวอย่าง (ใส่ครั้งแรกเท่านั้น) ----------
-if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n === 0) {
+// ---------- โครงสร้างตาราง ----------
+const SCHEMA_VERSION = '1';
+const AUTO_ID = '/*T![auto_id_cache] AUTO_ID_CACHE=1 */'; // TiDB: id เรียง 1,2,3 เหมือน MySQL ; MySQL ข้ามส่วนนี้ไป
+const TABLE_OPTS = 'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+
+const SCHEMA = [
+  // สมาชิก (member) บัญชีเดียวทั้งเช่ารถและปล่อยเช่ารถได้ ; admin แยกต่างหาก
+  `CREATE TABLE IF NOT EXISTS users (
+    id             BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name           VARCHAR(255) NOT NULL,
+    email          VARCHAR(255) NOT NULL UNIQUE,
+    phone          VARCHAR(32)  NOT NULL DEFAULT '',
+    password_hash  VARCHAR(255) NOT NULL,
+    role           VARCHAR(16)  NOT NULL DEFAULT 'member' CHECK (role IN ('member','admin')),
+    license_file   VARCHAR(64),
+    license_status VARCHAR(16)  NOT NULL DEFAULT 'none' CHECK (license_status IN ('none','pending','approved','rejected')),
+    license_note   VARCHAR(1000),
+    created_at     BIGINT NOT NULL
+  ) ${TABLE_OPTS} ${AUTO_ID}`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token      VARCHAR(64) PRIMARY KEY,
+    user_id    BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ${TABLE_OPTS}`,
+  `CREATE TABLE IF NOT EXISTS cars (
+    id            BIGINT PRIMARY KEY AUTO_INCREMENT,
+    owner_id      BIGINT NOT NULL,
+    brand         VARCHAR(100) NOT NULL,
+    model         VARCHAR(100) NOT NULL,
+    year          INT,
+    type          VARCHAR(20)  NOT NULL,
+    seats         INT          NOT NULL DEFAULT 5,
+    transmission  VARCHAR(10)  NOT NULL DEFAULT 'auto',
+    fuel          VARCHAR(20)  NOT NULL DEFAULT 'gasoline',
+    province      VARCHAR(100) NOT NULL,
+    location      VARCHAR(255) NOT NULL DEFAULT '',
+    lat           DOUBLE,
+    lng           DOUBLE,
+    daily_price   INT NOT NULL,
+    monthly_price INT NOT NULL DEFAULT 0,
+    deposit       INT NOT NULL DEFAULT 0,
+    instant       TINYINT NOT NULL DEFAULT 1,
+    delivery      TINYINT NOT NULL DEFAULT 0,
+    delivery_fee  INT NOT NULL DEFAULT 0,
+    image         VARCHAR(64),
+    image_credit  TEXT,
+    description   VARCHAR(2000) NOT NULL DEFAULT '',
+    active        TINYINT NOT NULL DEFAULT 1,
+    created_at    BIGINT NOT NULL,
+    CONSTRAINT fk_cars_owner FOREIGN KEY (owner_id) REFERENCES users(id)
+  ) ${TABLE_OPTS} ${AUTO_ID}`,
+  `CREATE TABLE IF NOT EXISTS bookings (
+    id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+    car_id           BIGINT NOT NULL,
+    renter_id        BIGINT NOT NULL,
+    rent_type        VARCHAR(10) NOT NULL CHECK (rent_type IN ('daily','monthly')),
+    start_date       VARCHAR(10) NOT NULL,
+    end_date         VARCHAR(10) NOT NULL,
+    days             INT NOT NULL,
+    units            INT NOT NULL,
+    unit_price       INT NOT NULL,
+    rental_price     INT NOT NULL,
+    delivery_fee     INT NOT NULL DEFAULT 0,
+    deposit          INT NOT NULL DEFAULT 0,
+    commission       INT NOT NULL DEFAULT 0,
+    commission_rate  DOUBLE NOT NULL DEFAULT 0,
+    total            INT NOT NULL,
+    owner_payout     INT NOT NULL,
+    pickup_method    VARCHAR(16) NOT NULL DEFAULT 'self',
+    delivery_place   VARCHAR(255),
+    status           VARCHAR(32) NOT NULL DEFAULT 'awaiting_payment',
+    payment_status   VARCHAR(16) NOT NULL DEFAULT 'unpaid',
+    payment_method   VARCHAR(32),
+    paid_at          BIGINT,
+    deposit_status   VARCHAR(16) NOT NULL DEFAULT 'none',
+    deposit_deducted INT NOT NULL DEFAULT 0,
+    return_note      VARCHAR(1000),
+    created_at       BIGINT NOT NULL,
+    INDEX idx_bookings_car (car_id, status, start_date, end_date),
+    INDEX idx_bookings_renter (renter_id),
+    CONSTRAINT fk_bookings_car    FOREIGN KEY (car_id)    REFERENCES cars(id),
+    CONSTRAINT fk_bookings_renter FOREIGN KEY (renter_id) REFERENCES users(id)
+  ) ${TABLE_OPTS} ${AUTO_ID}`,
+  `CREATE TABLE IF NOT EXISTS reviews (
+    id         BIGINT PRIMARY KEY AUTO_INCREMENT,
+    booking_id BIGINT NOT NULL UNIQUE,
+    car_id     BIGINT NOT NULL,
+    renter_id  BIGINT NOT NULL,
+    rating     INT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment    VARCHAR(2000) NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    INDEX idx_reviews_car (car_id),
+    CONSTRAINT fk_reviews_booking FOREIGN KEY (booking_id) REFERENCES bookings(id),
+    CONSTRAINT fk_reviews_car     FOREIGN KEY (car_id)     REFERENCES cars(id),
+    CONSTRAINT fk_reviews_renter  FOREIGN KEY (renter_id)  REFERENCES users(id)
+  ) ${TABLE_OPTS} ${AUTO_ID}`,
+  // รูปที่ผู้ใช้อัปโหลด (รูปรถ / ใบขับขี่) เก็บในฐานข้อมูล เพราะ Vercel ไม่มีดิสก์ถาวร
+  `CREATE TABLE IF NOT EXISTS files (
+    name       VARCHAR(64) PRIMARY KEY,
+    kind       VARCHAR(16) NOT NULL CHECK (kind IN ('car','license')),
+    mime       VARCHAR(32) NOT NULL,
+    data       MEDIUMBLOB NOT NULL,
+    created_at BIGINT NOT NULL
+  ) ${TABLE_OPTS}`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    \`key\`   VARCHAR(64) PRIMARY KEY,
+    \`value\` VARCHAR(255) NOT NULL
+  ) ${TABLE_OPTS}`,
+  "INSERT IGNORE INTO settings(`key`, `value`) VALUES ('commission_rate', '10')",
+];
+
+export const TABLES = ['reviews', 'bookings', 'files', 'sessions', 'cars', 'settings', 'users']; // ลำดับสำหรับ DROP (ลูกก่อนแม่)
+
+// ---------- บัญชีและรถตัวอย่าง ----------
+const DEMO_PASSWORD = '123456';
+
+async function seed(t) {
   const now = Date.now();
-  const addUser = db.prepare(`INSERT INTO users(name,email,phone,password_hash,role,license_status,created_at)
-    VALUES (?,?,?,?,?,?,?)`);
-  const admin = addUser.run('ผู้ดูแลระบบ', 'admin@test.com', '020000000', hashPassword(DEMO_PASSWORD), 'admin', 'none', now).lastInsertRowid;
-  const o1 = addUser.run('สมชาย ใจดี', 'host@test.com', '0811111111', hashPassword(DEMO_PASSWORD), 'member', 'approved', now).lastInsertRowid;
-  const o2 = addUser.run('มาลี ทะเลงาม', 'host2@test.com', '0822222222', hashPassword(DEMO_PASSWORD), 'member', 'none', now).lastInsertRowid;
-  const o3 = addUser.run('ประเสริฐ อีสานรุ่ง', 'host3@test.com', '0833333333', hashPassword(DEMO_PASSWORD), 'member', 'none', now).lastInsertRowid;
-  const r1 = addUser.run('นภา เดินทาง', 'user@test.com', '0899999999', hashPassword(DEMO_PASSWORD), 'member', 'approved', now).lastInsertRowid;
-  addUser.run('ธนา ยังไม่ยืนยัน', 'user2@test.com', '0888888888', hashPassword(DEMO_PASSWORD), 'member', 'none', now);
-  void admin;
+  const addUser = async (...v) => (await t.run(`INSERT INTO users(name,email,phone,password_hash,role,license_status,created_at)
+    VALUES (?,?,?,?,?,?,?)`, ...v)).insertId;
+  const pw = () => hashPassword(DEMO_PASSWORD);
+  await addUser('ผู้ดูแลระบบ', 'admin@test.com', '020000000', pw(), 'admin', 'none', now);
+  const o1 = await addUser('สมชาย ใจดี', 'host@test.com', '0811111111', pw(), 'member', 'approved', now);
+  const o2 = await addUser('มาลี ทะเลงาม', 'host2@test.com', '0822222222', pw(), 'member', 'none', now);
+  const o3 = await addUser('ประเสริฐ อีสานรุ่ง', 'host3@test.com', '0833333333', pw(), 'member', 'none', now);
+  const r1 = await addUser('นภา เดินทาง', 'user@test.com', '0899999999', pw(), 'member', 'approved', now);
+  await addUser('ธนา ยังไม่ยืนยัน', 'user2@test.com', '0888888888', pw(), 'member', 'none', now);
 
-  const addCar = db.prepare(`INSERT INTO cars(owner_id,brand,model,year,type,seats,transmission,fuel,province,location,lat,lng,
-    daily_price,monthly_price,deposit,instant,delivery,delivery_fee,description,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const cars = [
     [o1, 'Toyota', 'Yaris Ativ', 2022, 'eco', 5, 'auto', 'gasoline', 'เชียงใหม่', 'สนามบินเชียงใหม่', 18.7668, 98.9626, 900, 18000, 3000, 1, 1, 200, 'รถสะอาด ประหยัดน้ำมัน เหมาะเที่ยวในเมือง มีที่ชาร์จมือถือ'],
     [o1, 'Toyota', 'Fortuner', 2021, 'suv', 7, 'auto', 'diesel', 'เชียงใหม่', 'นิมมานเหมินท์', 18.7964, 98.9679, 2200, 45000, 5000, 1, 1, 300, 'SUV 7 ที่นั่ง ขึ้นดอยสบาย เหมาะกับครอบครัว'],
@@ -174,45 +218,74 @@ if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n === 0) {
     [o3, 'Mazda', '2', 2021, 'eco', 5, 'auto', 'gasoline', 'อุดรธานี', 'สนามบินอุดรธานี', 17.3864, 102.7883, 850, 17000, 2000, 1, 1, 200, 'รับรถที่สนามบินได้ทันทีหลังเครื่องลง'],
     [o3, 'Isuzu', 'D-Max', 2020, 'pickup', 4, 'manual', 'diesel', 'น่าน', 'ตัวเมืองน่าน', 18.7756, 100.773, 1100, 22000, 3000, 1, 0, 0, 'กระบะ 4 ประตู ขึ้นดอยเสมอดาวสบาย'],
   ];
-  for (const c of cars) addCar.run(...c, now);
+  const carIds = [];
+  for (const [i, c] of cars.entries()) {
+    // รูปตัวอย่างจาก Wikimedia Commons อยู่ใน public/img/cars/ (เครดิตใน seed-credits.js)
+    const cr = SEED_CREDITS[String(i + 1)];
+    const { file, ...credit } = cr || {};
+    carIds.push((await t.run(`INSERT INTO cars(owner_id,brand,model,year,type,seats,transmission,fuel,province,location,lat,lng,
+      daily_price,monthly_price,deposit,instant,delivery,delivery_fee,description,image,image_credit,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ...c, file ?? null, cr ? JSON.stringify(credit) : null, now)).insertId);
+  }
 
   // ตัวอย่างการเช่าที่เสร็จสิ้นแล้ว + รีวิว
   const s = addDays(todayStr(), -20), e = addDays(todayStr(), -17);
-  const b = db.prepare(`INSERT INTO bookings(car_id,renter_id,rent_type,start_date,end_date,days,units,unit_price,rental_price,
+  const b = (await t.run(`INSERT INTO bookings(car_id,renter_id,rent_type,start_date,end_date,days,units,unit_price,rental_price,
     delivery_fee,deposit,commission,commission_rate,total,owner_payout,pickup_method,status,payment_status,payment_method,paid_at,deposit_status,created_at)
-    VALUES (1,?,'daily',?,?,3,3,900,2700,0,3000,270,10,5700,2430,'self','completed','paid','promptpay',?,'refunded',?)`)
-    .run(r1, s, e, now, now).lastInsertRowid;
-  db.prepare(`INSERT INTO reviews(booking_id,car_id,renter_id,rating,comment,created_at) VALUES (?,1,?,5,?,?)`)
-    .run(b, r1, 'รถสะอาดมาก เจ้าของมาส่งที่สนามบินตรงเวลา แนะนำเลยครับ', now);
+    VALUES (?,?,'daily',?,?,3,3,900,2700,0,3000,270,10,5700,2430,'self','completed','paid','promptpay',?,'refunded',?)`,
+    carIds[0], r1, s, e, now, now)).insertId;
+  await t.run('INSERT INTO reviews(booking_id,car_id,renter_id,rating,comment,created_at) VALUES (?,?,?,5,?,?)',
+    b, carIds[0], r1, 'รถสะอาดมาก เจ้าของมาส่งที่สนามบินตรงเวลา แนะนำเลยครับ', now);
 }
 
-// ---------- รูปรถตัวอย่าง (Wikimedia Commons) ใส่ครั้งเดียว ----------
-// รูปและเครดิตอยู่ใน seed-images/ ; คัดลอกไป uploads/cars แล้วผูกกับรถตัวอย่างคันที่ยังไม่มีรูป
-const SEED_DIR = path.join(import.meta.dirname, 'seed-images');
-const seedFlag = db.prepare("SELECT value FROM settings WHERE key = 'seed_photos_v1'").get();
-if (!seedFlag && fs.existsSync(path.join(SEED_DIR, 'credits.json'))) {
-  const credits = JSON.parse(fs.readFileSync(path.join(SEED_DIR, 'credits.json'), 'utf8'));
-  const upDir = path.join(UPLOAD_DIR, 'cars');
-  fs.mkdirSync(upDir, { recursive: true });
-  const setImg = db.prepare('UPDATE cars SET image = ?, image_credit = ? WHERE id = ? AND image IS NULL');
-  for (const [id, c] of Object.entries(credits)) {
-    const src = path.join(SEED_DIR, path.basename(c.file));
-    if (!fs.existsSync(src)) continue;
-    fs.copyFileSync(src, path.join(upDir, path.basename(c.file)));
-    const { file, ...credit } = c;
-    void file;
-    setImg.run(path.basename(c.file), JSON.stringify(credit), Number(id));
+// ---------- เตรียมฐานข้อมูล (สร้าง database/ตาราง/ข้อมูลตัวอย่าง ถ้ายังไม่มี) ----------
+async function ensureDatabase() {
+  try {
+    return await db.get("SELECT `value` FROM settings WHERE `key` = 'schema_version'");
+  } catch (e) {
+    if (e.code === 'ER_BAD_DB_ERROR') {
+      // ยังไม่มี database: สร้างก่อน แล้วค่อยสร้างตาราง
+      const { database, ...noDb } = CONFIG;
+      const conn = await mysql.createConnection(noDb);
+      try { await conn.query(`CREATE DATABASE IF NOT EXISTS \`${database.replace(/`/g, '``')}\` DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_bin`); }
+      finally { await conn.end(); }
+      return null;
+    }
+    if (e.code === 'ER_NO_SUCH_TABLE') return null;
+    throw e;
   }
-  db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('seed_photos_v1', '1')").run();
 }
 
-// ---------- รหัสผ่านแอดมินจาก environment variable (ใช้บนเว็บจริง) ----------
-// ตั้ง ADMIN_PASSWORD บน Render แล้วรหัสแอดมินจะเป็นค่านั้นทุกครั้งที่เซิร์ฟเวอร์เริ่ม
-if (process.env.ADMIN_PASSWORD) {
-  const admin = db.prepare("SELECT id, password_hash FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get();
-  if (admin && !verifyPassword(process.env.ADMIN_PASSWORD, admin.password_hash)) {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(process.env.ADMIN_PASSWORD), admin.id);
+async function init() {
+  const ver = await ensureDatabase();
+  if (ver?.value !== SCHEMA_VERSION) {
+    for (const sql of SCHEMA) await db.run(sql);
+    await db.run("REPLACE INTO settings(`key`, `value`) VALUES ('schema_version', ?)", SCHEMA_VERSION);
   }
-} else if (process.env.NODE_ENV === 'production') {
-  console.warn('[security] ADMIN_PASSWORD is not set: the admin account still uses the demo password');
+  if ((await db.get('SELECT COUNT(*) AS n FROM users')).n === 0) {
+    try {
+      await db.tx(seed);
+      console.log('[db] ใส่ข้อมูลตัวอย่างแล้ว');
+    } catch (e) {
+      if (e.code !== 'ER_DUP_ENTRY') throw e; // อีก instance ใส่ไปพร้อมกันแล้ว
+    }
+  }
+
+  // รหัสผ่านแอดมินจาก environment variable (ใช้บนเว็บจริง)
+  if (process.env.ADMIN_PASSWORD) {
+    const admin = await db.get("SELECT id, password_hash FROM users WHERE role = 'admin' ORDER BY id LIMIT 1");
+    if (admin && !verifyPassword(process.env.ADMIN_PASSWORD, admin.password_hash)) {
+      await db.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(process.env.ADMIN_PASSWORD), admin.id);
+    }
+  } else if (process.env.NODE_ENV === 'production') {
+    console.warn('[security] ADMIN_PASSWORD is not set: the admin account still uses the demo password');
+  }
+}
+
+let ready;
+/** เรียกครั้งแรกจะเตรียมฐานข้อมูล ครั้งต่อไปคืน promise เดิม (ถ้าล้มเหลวจะลองใหม่ในคำขอถัดไป) */
+export function initDb() {
+  ready ??= init().catch((e) => { ready = undefined; throw e; });
+  return ready;
 }

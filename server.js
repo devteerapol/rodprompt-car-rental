@@ -1,18 +1,13 @@
 import express from 'express';
 import multer from 'multer';
 import path from 'node:path';
-import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { db, UPLOAD_DIR } from './db.js';
+import { db, initDb } from './db.js';
 import { hashPassword, verifyPassword, todayStr, addDays, diffDays, isDate, distanceKm } from './util.js';
 import { PROVINCES, PROVINCE_INFO } from './public/provinces.js';
 
 const ROOT = import.meta.dirname;
-const UP_CARS = path.join(UPLOAD_DIR, 'cars');
-const UP_LIC = path.join(UPLOAD_DIR, 'licenses');
 const IS_PROD = process.env.NODE_ENV === 'production';
-fs.mkdirSync(UP_CARS, { recursive: true });
-fs.mkdirSync(UP_LIC, { recursive: true });
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOLD_MINUTES = 15; // เวลาที่ล็อกรถไว้ระหว่างรอชำระเงิน
@@ -24,12 +19,19 @@ app.set('trust proxy', 1); // อยู่หลัง proxy ของ Render: �
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
+// เตรียมฐานข้อมูลก่อนตอบคำขอแรก (บน Vercel ทุก cold start)
+app.use(async (req, res, next) => {
+  if (!req.path.startsWith('/api') && !req.path.startsWith('/uploads')) return next();
+  await initDb();
+  next();
+});
+
 // ---------- helpers ----------
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 const fail = (status, msg) => { throw new HttpError(status, msg); };
-const getRate = () => Number(db.prepare("SELECT value FROM settings WHERE key='commission_rate'").get()?.value ?? 10);
+const getRate = async () => Number((await db.get("SELECT `value` FROM settings WHERE `key` = 'commission_rate'"))?.value ?? 10);
 
 function parseCookies(header = '') {
   const out = {};
@@ -52,19 +54,19 @@ function parseCredit(s) {
 }
 const carOut = (c) => ({ ...c, instant: !!c.instant, delivery: !!c.delivery, active: !!c.active, image_credit: parseCredit(c.image_credit) });
 
-function startSession(res, userId) {
+async function startSession(res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const maxAge = 30 * 864e5;
-  db.prepare('INSERT INTO sessions(token,user_id,expires_at) VALUES (?,?,?)').run(token, userId, Date.now() + maxAge);
+  await db.run('INSERT INTO sessions(token,user_id,expires_at) VALUES (?,?,?)', token, userId, Date.now() + maxAge);
   res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge });
 }
 
 // แนบผู้ใช้จาก session cookie
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   const sid = parseCookies(req.headers.cookie).sid;
-  if (sid) {
-    req.user = db.prepare(`SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token = ? AND s.expires_at > ?`).get(sid, Date.now());
+  if (sid && req.path.startsWith('/api')) {
+    req.user = await db.get(`SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token = ? AND s.expires_at > ?`, sid, Date.now());
   }
   next();
 });
@@ -76,33 +78,41 @@ const auth = (...roles) => (req, res, next) => {
 };
 
 const MIME_EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
-const imageUpload = (dir) => multer({
-  storage: multer.diskStorage({
-    destination: dir,
-    filename: (req, file, cb) => cb(null, crypto.randomBytes(12).toString('hex') + MIME_EXT[file.mimetype]),
-  }),
-  limits: { fileSize: 5 * 1024 * 1024 },
+// รูปที่อัปโหลดเก็บในตาราง files ของ TiDB (Vercel ไม่มีดิสก์ถาวร และรับไฟล์ได้ไม่เกิน ~4.5MB ต่อคำขอ)
+const MAX_UPLOAD_MB = 4;
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024 },
   fileFilter: (req, file, cb) =>
     MIME_EXT[file.mimetype] ? cb(null, true) : cb(new HttpError(400, 'รองรับเฉพาะไฟล์รูป JPG, PNG หรือ WEBP')),
 });
-const uploadCar = imageUpload(UP_CARS);
-const uploadLicense = imageUpload(UP_LIC);
-const removeFile = (dir, name) => { if (name) fs.rm(path.join(dir, path.basename(name)), { force: true }, () => {}); };
-
-function expireHolds() {
-  db.prepare(`UPDATE bookings SET status='expired' WHERE status='awaiting_payment' AND created_at < ?`)
-    .run(Date.now() - HOLD_MINUTES * 60000);
+async function saveFile(kind, file, q = db) {
+  if (!file) return null;
+  const name = crypto.randomBytes(12).toString('hex') + MIME_EXT[file.mimetype];
+  await q.run('INSERT INTO files(name,kind,mime,data,created_at) VALUES (?,?,?,?,?)', name, kind, file.mimetype, file.buffer, Date.now());
+  return name;
+}
+const removeFile = async (name, q = db) => { if (name) await q.run('DELETE FROM files WHERE name = ?', name); };
+async function sendFile(res, kind, name, cache) {
+  const f = await db.get('SELECT mime, data FROM files WHERE name = ? AND kind = ?', String(name), kind);
+  if (!f) fail(404, 'ไม่พบไฟล์');
+  res.set({ 'Content-Type': f.mime, 'Cache-Control': cache, 'X-Content-Type-Options': 'nosniff' });
+  res.send(f.data);
 }
 
-function isAvailable(carId, start, end, excludeId = 0) {
-  expireHolds();
-  const ph = ACTIVE_STATUSES.map(() => '?').join(',');
-  const r = db.prepare(`SELECT COUNT(*) AS n FROM bookings WHERE car_id = ? AND id <> ? AND status IN (${ph})
-    AND start_date < ? AND end_date > ?`).get(carId, excludeId, ...ACTIVE_STATUSES, end, start);
+const expireHolds = (q = db) => q.run(`UPDATE bookings SET status = 'expired' WHERE status = 'awaiting_payment' AND created_at < ?`,
+  Date.now() - HOLD_MINUTES * 60000);
+
+const ph = ACTIVE_STATUSES.map(() => '?').join(',');
+
+// เรียก expireHolds() ก่อนใช้
+async function isAvailable(carId, start, end, q = db) {
+  const r = await q.get(`SELECT COUNT(*) AS n FROM bookings WHERE car_id = ? AND status IN (${ph})
+    AND start_date < ? AND end_date > ?`, carId, ...ACTIVE_STATUSES, end, start);
   return r.n === 0;
 }
 
-function computeQuote(car, b) {
+async function computeQuote(car, b, q = db) {
   const rentType = b.rent_type === 'monthly' ? 'monthly' : 'daily';
   const start = b.start_date;
   if (!isDate(start)) fail(400, 'กรุณาเลือกวันรับรถ');
@@ -125,24 +135,24 @@ function computeQuote(car, b) {
   if (pickup === 'delivery' && !car.delivery) fail(400, 'รถคันนี้ไม่มีบริการส่งรถ');
   const rental = units * unitPrice;
   const deliveryFee = pickup === 'delivery' ? car.delivery_fee : 0;
-  const rate = getRate();
+  const rate = await getRate();
   const commission = Math.round((rental * rate) / 100);
   return {
     rent_type: rentType, start_date: start, end_date: end, days, units, unit_price: unitPrice,
     rental_price: rental, delivery_fee: deliveryFee, deposit: car.deposit, commission, commission_rate: rate,
     total: rental + deliveryFee + car.deposit, owner_payout: rental + deliveryFee - commission,
-    pickup_method: pickup, available: isAvailable(car.id, start, end),
+    pickup_method: pickup, available: await isAvailable(car.id, start, end, q),
   };
 }
 
-const getCar = (id) => db.prepare(`SELECT c.*, u.name AS owner_name,
+const getCar = (id) => db.get(`SELECT c.*, u.name AS owner_name,
   (SELECT ROUND(AVG(rating),1) FROM reviews r WHERE r.car_id = c.id) AS rating,
   (SELECT COUNT(*) FROM reviews r WHERE r.car_id = c.id) AS review_count
-  FROM cars c JOIN users u ON u.id = c.owner_id WHERE c.id = ?`).get(id);
+  FROM cars c JOIN users u ON u.id = c.owner_id WHERE c.id = ?`, id);
 
-function getBookingFor(req, id) {
-  const b = db.prepare(`SELECT b.*, c.owner_id, c.brand, c.model, c.year, c.type, c.image, c.province, c.location, c.instant
-    FROM bookings b JOIN cars c ON c.id = b.car_id WHERE b.id = ?`).get(id);
+async function getBookingFor(req, id) {
+  const b = await db.get(`SELECT b.*, c.owner_id, c.brand, c.model, c.year, c.type, c.image, c.province, c.location, c.instant
+    FROM bookings b JOIN cars c ON c.id = b.car_id WHERE b.id = ?`, id);
   if (!b) fail(404, 'ไม่พบการจองนี้');
   const u = req.user;
   if (u.role !== 'admin' && b.renter_id !== u.id && b.owner_id !== u.id) fail(403, 'คุณไม่มีสิทธิ์ดูการจองนี้');
@@ -150,7 +160,7 @@ function getBookingFor(req, id) {
 }
 
 // ================= AUTH =================
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const name = String(req.body.name || '').trim();
   const email = String(req.body.email || '').trim().toLowerCase();
   const phone = String(req.body.phone || '').replace(/[^\d+]/g, '');
@@ -160,28 +170,34 @@ app.post('/api/auth/register', (req, res) => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'รูปแบบอีเมลไม่ถูกต้อง');
   if (!/^\+?\d{9,12}$/.test(phone)) fail(400, 'กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง');
   if (password.length < 6) fail(400, 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร');
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) fail(409, 'อีเมลนี้ถูกใช้สมัครแล้ว');
-  const id = db.prepare(`INSERT INTO users(name,email,phone,password_hash,role,created_at) VALUES (?,?,?,?,?,?)`)
-    .run(name, email, phone, hashPassword(password), role, Date.now()).lastInsertRowid;
-  startSession(res, id);
-  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(id)) });
+  if (await db.get('SELECT 1 FROM users WHERE email = ?', email)) fail(409, 'อีเมลนี้ถูกใช้สมัครแล้ว');
+  let id;
+  try {
+    ({ insertId: id } = await db.run(`INSERT INTO users(name,email,phone,password_hash,role,created_at) VALUES (?,?,?,?,?,?)`,
+      name, email, phone, hashPassword(password), role, Date.now()));
+  } catch (e) {
+    if (e.code === 'ER_DUP_ENTRY') fail(409, 'อีเมลนี้ถูกใช้สมัครแล้ว');
+    throw e;
+  }
+  await startSession(res, id);
+  res.json({ user: publicUser(await db.get('SELECT * FROM users WHERE id = ?', id)) });
 });
 
-// จำกัดการลองรหัสผ่าน: ผิดได้ 10 ครั้งต่อ 15 นาที ต่อ IP
+// จำกัดการลองรหัสผ่าน: ผิดได้ 10 ครั้งต่อ 15 นาที ต่อ IP (นับแยกในแต่ละ instance ของเซิร์ฟเวอร์)
 const LOGIN_WINDOW = 15 * 60000, LOGIN_MAX = 10;
 const loginFails = new Map();
 setInterval(() => { const now = Date.now(); for (const [k, v] of loginFails) if (now - v.start > LOGIN_WINDOW) loginFails.delete(k); }, LOGIN_WINDOW).unref();
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const ip = req.ip || 'unknown';
   const rec = loginFails.get(ip);
   if (rec && Date.now() - rec.start < LOGIN_WINDOW && rec.count >= LOGIN_MAX) fail(429, 'ลองเข้าสู่ระบบผิดหลายครั้งเกินไป กรุณารอ 15 นาที');
   // เข้าสู่ระบบได้ทั้งอีเมลเต็ม หรือชื่อผู้ใช้ (ส่วนหน้า @ ของอีเมล) เช่น admin
   const login = String(req.body.email || '').trim().toLowerCase();
   let u;
-  if (login.includes('@')) u = db.prepare('SELECT * FROM users WHERE email = ?').get(login);
+  if (login.includes('@')) u = await db.get('SELECT * FROM users WHERE email = ?', login);
   else if (login) {
-    const rows = db.prepare("SELECT * FROM users WHERE substr(email, 1, instr(email, '@') - 1) = ?").all(login);
+    const rows = await db.all("SELECT * FROM users WHERE SUBSTRING_INDEX(email, '@', 1) = ? LIMIT 2", login);
     if (rows.length === 1) u = rows[0];
   }
   if (!u || !verifyPassword(String(req.body.password || ''), u.password_hash)) {
@@ -191,48 +207,56 @@ app.post('/api/auth/login', (req, res) => {
     fail(401, 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง');
   }
   loginFails.delete(ip);
-  startSession(res, u.id);
+  await startSession(res, u.id);
   res.json({ user: publicUser(u) });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   const sid = parseCookies(req.headers.cookie).sid;
-  if (sid) db.prepare('DELETE FROM sessions WHERE token = ?').run(sid);
+  if (sid) await db.run('DELETE FROM sessions WHERE token = ?', sid);
   res.clearCookie('sid');
   res.json({ ok: true });
 });
 
 app.get('/api/me', (req, res) => res.json({ user: publicUser(req.user) || null }));
 
-app.put('/api/me', auth(), (req, res) => {
+app.put('/api/me', auth(), async (req, res) => {
   const name = String(req.body.name || '').trim();
   const phone = String(req.body.phone || '').replace(/[^\d+]/g, '');
   if (name.length < 2) fail(400, 'กรุณากรอกชื่อ-นามสกุล');
   if (!/^\+?\d{9,12}$/.test(phone)) fail(400, 'กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง');
-  db.prepare('UPDATE users SET name = ?, phone = ? WHERE id = ?').run(name, phone, req.user.id);
-  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) });
+  await db.run('UPDATE users SET name = ?, phone = ? WHERE id = ?', name, phone, req.user.id);
+  res.json({ user: publicUser(await db.get('SELECT * FROM users WHERE id = ?', req.user.id)) });
 });
 
-app.post('/api/me/license', auth(), uploadLicense.single('license'), (req, res) => {
+app.post('/api/me/license', auth(), upload.single('license'), async (req, res) => {
   if (!req.file) fail(400, 'กรุณาเลือกรูปใบขับขี่');
-  removeFile(UP_LIC, req.user.license_file);
-  db.prepare(`UPDATE users SET license_file = ?, license_status = 'pending', license_note = NULL WHERE id = ?`)
-    .run(req.file.filename, req.user.id);
-  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) });
+  await db.tx(async (t) => {
+    const name = await saveFile('license', req.file, t);
+    await t.run(`UPDATE users SET license_file = ?, license_status = 'pending', license_note = NULL WHERE id = ?`, name, req.user.id);
+    await removeFile(req.user.license_file, t);
+  });
+  res.json({ user: publicUser(await db.get('SELECT * FROM users WHERE id = ?', req.user.id)) });
 });
 
 // รูปใบขับขี่: ดูได้เฉพาะเจ้าของบัญชีและแอดมิน
-app.get('/api/files/license/:userId', auth(), (req, res) => {
+app.get('/api/files/license/:userId', auth(), async (req, res) => {
   const id = Number(req.params.userId);
   if (req.user.role !== 'admin' && req.user.id !== id) fail(403, 'คุณไม่มีสิทธิ์ดูไฟล์นี้');
-  const u = db.prepare('SELECT license_file FROM users WHERE id = ?').get(id);
+  const u = await db.get('SELECT license_file FROM users WHERE id = ?', id);
   if (!u?.license_file) fail(404, 'ไม่พบไฟล์');
-  res.set('Cache-Control', 'private, no-store');
-  res.sendFile(path.join(UP_LIC, path.basename(u.license_file)));
+  await sendFile(res, 'license', u.license_file, 'private, no-store');
+});
+
+// รูปรถ: รูปตัวอย่างอยู่ใน public/img/cars ; รูปที่เจ้าของรถอัปโหลดอยู่ในตาราง files
+app.get('/uploads/cars/:name', async (req, res) => {
+  const name = path.basename(req.params.name);
+  if (/^seed-car-\d+\.jpg$/.test(name)) return res.redirect(301, `/img/cars/${name}`);
+  await sendFile(res, 'car', name, 'public, max-age=604800, immutable');
 });
 
 // ================= CARS (public) =================
-app.get('/api/cars', (req, res) => {
+app.get('/api/cars', async (req, res) => {
   const q = req.query;
   const where = ['c.active = 1'];
   const params = [];
@@ -249,14 +273,14 @@ app.get('/api/cars', (req, res) => {
   if (q.delivery === '1') where.push('c.delivery = 1');
   if (q.monthly === '1') where.push('c.monthly_price > 0');
   if (q.q) {
-    where.push("(c.brand || ' ' || c.model || ' ' || c.location) LIKE ?");
-    params.push(`%${String(q.q).trim()}%`);
+    where.push("LOWER(CONCAT_WS(' ', c.brand, c.model, c.location)) LIKE ?");
+    params.push(`%${String(q.q).trim().toLowerCase()}%`);
   }
 
-  let rows = db.prepare(`SELECT c.*, u.name AS owner_name,
+  let rows = await db.all(`SELECT c.*, u.name AS owner_name,
     (SELECT ROUND(AVG(rating),1) FROM reviews r WHERE r.car_id = c.id) AS rating,
     (SELECT COUNT(*) FROM reviews r WHERE r.car_id = c.id) AS review_count
-    FROM cars c JOIN users u ON u.id = c.owner_id WHERE ${where.join(' AND ')}`).all(...params);
+    FROM cars c JOIN users u ON u.id = c.owner_id WHERE ${where.join(' AND ')}`, ...params);
 
   let start = isDate(q.start) ? q.start : null;
   let end = isDate(q.end) ? q.end : null;
@@ -265,7 +289,12 @@ app.get('/api/cars', (req, res) => {
     if (!start) { start = todayStr(); end = addDays(start, 1); }
   }
   if (start && (!end || end <= start)) end = addDays(start, 1);
-  if (start) rows = rows.filter((c) => isAvailable(c.id, start, end));
+  if (start) {
+    await expireHolds();
+    const busy = new Set((await db.all(`SELECT DISTINCT car_id FROM bookings WHERE status IN (${ph})
+      AND start_date < ? AND end_date > ?`, ...ACTIVE_STATUSES, end, start)).map((r) => r.car_id));
+    rows = rows.filter((c) => !busy.has(c.id));
+  }
 
   const lat = Number(q.lat), lng = Number(q.lng);
   const hasGeo = q.lat && q.lng && Number.isFinite(lat) && Number.isFinite(lng);
@@ -290,110 +319,129 @@ app.get('/api/cars', (req, res) => {
   res.json({ cars: rows.slice(0, limit).map(carOut), start, end });
 });
 
-app.get('/api/cars/:id', (req, res) => {
-  const c = getCar(Number(req.params.id));
+app.get('/api/cars/:id', async (req, res) => {
+  const c = await getCar(Number(req.params.id));
   if (!c || (!c.active && c.owner_id !== req.user?.id && req.user?.role !== 'admin')) fail(404, 'ไม่พบรถคันนี้');
-  expireHolds();
-  const ph = ACTIVE_STATUSES.map(() => '?').join(',');
-  const booked = db.prepare(`SELECT start_date, end_date FROM bookings WHERE car_id = ? AND status IN (${ph})
-    AND end_date > ? ORDER BY start_date`).all(c.id, ...ACTIVE_STATUSES, todayStr());
-  const reviews = db.prepare(`SELECT r.rating, r.comment, r.created_at, u.name FROM reviews r
-    JOIN users u ON u.id = r.renter_id WHERE r.car_id = ? ORDER BY r.created_at DESC LIMIT 20`).all(c.id);
+  await expireHolds();
+  const [booked, reviews] = await Promise.all([
+    db.all(`SELECT start_date, end_date FROM bookings WHERE car_id = ? AND status IN (${ph})
+      AND end_date > ? ORDER BY start_date`, c.id, ...ACTIVE_STATUSES, todayStr()),
+    db.all(`SELECT r.rating, r.comment, r.created_at, u.name FROM reviews r
+      JOIN users u ON u.id = r.renter_id WHERE r.car_id = ? ORDER BY r.created_at DESC LIMIT 20`, c.id),
+  ]);
   res.json({ car: carOut(c), booked, reviews });
 });
 
 // จำนวนรถที่เปิดให้เช่าในแต่ละจังหวัด (ใช้ในตัวเลือกจังหวัด)
-app.get('/api/provinces', (req, res) => {
-  const rows = db.prepare('SELECT province, COUNT(*) AS n FROM cars WHERE active = 1 GROUP BY province').all();
+app.get('/api/provinces', async (req, res) => {
+  const rows = await db.all('SELECT province, COUNT(*) AS n FROM cars WHERE active = 1 GROUP BY province');
   res.json({ counts: Object.fromEntries(rows.map((r) => [r.province, r.n])) });
 });
 
-app.get('/api/credits', (req, res) => {
-  const rows = db.prepare(`SELECT id, brand, model, year, image_credit FROM cars
-    WHERE active = 1 AND image_credit IS NOT NULL ORDER BY id`).all();
+app.get('/api/credits', async (req, res) => {
+  const rows = await db.all(`SELECT id, brand, model, year, image_credit FROM cars
+    WHERE active = 1 AND image_credit IS NOT NULL ORDER BY id`);
   res.json({ credits: rows.map((r) => ({ ...r, image_credit: parseCredit(r.image_credit) })) });
 });
 
-app.get('/api/cars/:id/quote', (req, res) => {
-  const c = getCar(Number(req.params.id));
+app.get('/api/cars/:id/quote', async (req, res) => {
+  const c = await getCar(Number(req.params.id));
   if (!c || !c.active) fail(404, 'ไม่พบรถคันนี้');
-  res.json({ quote: computeQuote(c, req.query) });
+  await expireHolds();
+  res.json({ quote: await computeQuote(c, req.query) });
 });
 
 // ================= BOOKINGS (renter) =================
-app.post('/api/bookings', auth('member'), (req, res) => {
-  const c = getCar(Number(req.body.car_id));
+app.post('/api/bookings', auth('member'), async (req, res) => {
+  const c = await getCar(Number(req.body.car_id));
   if (!c || !c.active) fail(404, 'ไม่พบรถคันนี้');
   if (c.owner_id === req.user.id) fail(400, 'ไม่สามารถจองรถของตัวเองได้');
   if (req.user.license_status !== 'approved')
     fail(403, 'ต้องอัปโหลดใบขับขี่และได้รับการยืนยันจากระบบก่อนจองรถ');
-  const qt = computeQuote(c, req.body);
-  if (!qt.available) fail(409, 'ขออภัย รถคันนี้ถูกจองในช่วงเวลาดังกล่าวแล้ว');
   const place = String(req.body.delivery_place || '').trim();
-  if (qt.pickup_method === 'delivery' && place.length < 3) fail(400, 'กรุณาระบุสถานที่ให้ส่งรถ');
+  await expireHolds();
 
-  const id = db.prepare(`INSERT INTO bookings(car_id,renter_id,rent_type,start_date,end_date,days,units,unit_price,rental_price,
-    delivery_fee,deposit,commission,commission_rate,total,owner_payout,pickup_method,delivery_place,status,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment',?)`).run(
-    c.id, req.user.id, qt.rent_type, qt.start_date, qt.end_date, qt.days, qt.units, qt.unit_price, qt.rental_price,
-    qt.delivery_fee, qt.deposit, qt.commission, qt.commission_rate, qt.total, qt.owner_payout, qt.pickup_method,
-    qt.pickup_method === 'delivery' ? place : null, Date.now()).lastInsertRowid;
+  // ล็อกแถวรถคันนี้ไว้ระหว่างตรวจว่าว่างแล้วบันทึกการจอง กันสองคนจองช่วงเดียวกันพร้อมกัน
+  const id = await db.tx(async (t) => {
+    await t.get('SELECT id FROM cars WHERE id = ? FOR UPDATE', c.id);
+    const qt = await computeQuote(c, req.body, t);
+    if (!qt.available) fail(409, 'ขออภัย รถคันนี้ถูกจองในช่วงเวลาดังกล่าวแล้ว');
+    if (qt.pickup_method === 'delivery' && place.length < 3) fail(400, 'กรุณาระบุสถานที่ให้ส่งรถ');
+    return (await t.run(`INSERT INTO bookings(car_id,renter_id,rent_type,start_date,end_date,days,units,unit_price,rental_price,
+      delivery_fee,deposit,commission,commission_rate,total,owner_payout,pickup_method,delivery_place,status,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment',?)`,
+      c.id, req.user.id, qt.rent_type, qt.start_date, qt.end_date, qt.days, qt.units, qt.unit_price, qt.rental_price,
+      qt.delivery_fee, qt.deposit, qt.commission, qt.commission_rate, qt.total, qt.owner_payout, qt.pickup_method,
+      qt.pickup_method === 'delivery' ? place : null, Date.now())).insertId;
+  });
   res.json({ id: Number(id) });
 });
 
-app.get('/api/bookings/my', auth(), (req, res) => {
-  expireHolds();
-  const rows = db.prepare(`SELECT b.*, c.brand, c.model, c.year, c.type, c.image, c.province, c.location,
+app.get('/api/bookings/my', auth(), async (req, res) => {
+  await expireHolds();
+  const rows = await db.all(`SELECT b.*, c.brand, c.model, c.year, c.type, c.image, c.province, c.location,
       u.name AS owner_name, u.phone AS owner_phone,
       EXISTS(SELECT 1 FROM reviews r WHERE r.booking_id = b.id) AS reviewed
     FROM bookings b JOIN cars c ON c.id = b.car_id JOIN users u ON u.id = c.owner_id
-    WHERE b.renter_id = ? ORDER BY b.created_at DESC`).all(req.user.id);
+    WHERE b.renter_id = ? ORDER BY b.created_at DESC`, req.user.id);
   // เปิดเผยเบอร์เจ้าของรถเมื่อการจองยืนยันแล้วเท่านั้น
   for (const r of rows) if (!['confirmed', 'active', 'completed'].includes(r.status)) r.owner_phone = null;
   res.json({ bookings: rows.map((r) => ({ ...r, reviewed: !!r.reviewed, expires_at: r.created_at + HOLD_MINUTES * 60000 })) });
 });
 
-app.get('/api/bookings/:id', auth(), (req, res) => {
-  expireHolds();
-  const b = getBookingFor(req, Number(req.params.id));
+app.get('/api/bookings/:id', auth(), async (req, res) => {
+  await expireHolds();
+  const b = await getBookingFor(req, Number(req.params.id));
   res.json({ booking: { ...b, expires_at: b.created_at + HOLD_MINUTES * 60000 } });
 });
 
+// เปลี่ยนสถานะการจองเฉพาะเมื่อสถานะยังเป็นแบบที่ตรวจไว้ (กันกดซ้ำหรือสองคำขอพร้อมกัน)
+async function updateBooking(b, fromStatuses, sql, ...params) {
+  const r = await db.run(`UPDATE bookings SET ${sql} WHERE id = ? AND status IN (${fromStatuses.map(() => '?').join(',')})`,
+    ...params, b.id, ...fromStatuses);
+  if (r.affectedRows !== 1) fail(409, 'สถานะการจองเปลี่ยนไปแล้ว กรุณารีเฟรชหน้า');
+}
+
 // ชำระเงิน (โหมดสาธิต — จำลองการชำระผ่านระบบกลาง)
-app.post('/api/bookings/:id/pay', auth(), (req, res) => {
-  expireHolds();
-  const b = getBookingFor(req, Number(req.params.id));
+app.post('/api/bookings/:id/pay', auth(), async (req, res) => {
+  await expireHolds();
+  const b = await getBookingFor(req, Number(req.params.id));
   if (b.renter_id !== req.user.id) fail(403, 'คุณไม่มีสิทธิ์ชำระการจองนี้');
   if (b.status === 'expired') fail(410, 'หมดเวลาชำระเงินแล้ว กรุณาจองใหม่');
   if (b.status !== 'awaiting_payment') fail(400, 'การจองนี้ชำระเงินแล้วหรือไม่อยู่ในสถานะรอชำระ');
   const method = ['promptpay', 'card'].includes(req.body.method) ? req.body.method : fail(400, 'กรุณาเลือกวิธีชำระเงิน');
   const status = b.instant ? 'confirmed' : 'pending';
-  db.prepare(`UPDATE bookings SET status = ?, payment_status = 'paid', payment_method = ?, paid_at = ?, deposit_status = 'held'
-    WHERE id = ?`).run(status, method, Date.now(), b.id);
+  await updateBooking(b, ['awaiting_payment'],
+    `status = ?, payment_status = 'paid', payment_method = ?, paid_at = ?, deposit_status = 'held'`, status, method, Date.now());
   res.json({ ok: true, status });
 });
 
-app.post('/api/bookings/:id/cancel', auth(), (req, res) => {
-  expireHolds();
-  const b = getBookingFor(req, Number(req.params.id));
+app.post('/api/bookings/:id/cancel', auth(), async (req, res) => {
+  await expireHolds();
+  const b = await getBookingFor(req, Number(req.params.id));
   if (b.renter_id !== req.user.id) fail(403, 'คุณไม่มีสิทธิ์ยกเลิกการจองนี้');
   if (!['awaiting_payment', 'pending', 'confirmed'].includes(b.status)) fail(400, 'ไม่สามารถยกเลิกการจองในสถานะนี้ได้');
   if (b.status === 'confirmed' && b.start_date <= todayStr()) fail(400, 'ยกเลิกได้ก่อนวันรับรถเท่านั้น กรุณาติดต่อเจ้าของรถ');
   const paid = b.payment_status === 'paid';
-  db.prepare(`UPDATE bookings SET status = 'cancelled', payment_status = ?, deposit_status = ? WHERE id = ?`)
-    .run(paid ? 'refunded' : 'unpaid', paid ? 'refunded' : 'none', b.id);
+  await updateBooking(b, [b.status], `status = 'cancelled', payment_status = ?, deposit_status = ?`,
+    paid ? 'refunded' : 'unpaid', paid ? 'refunded' : 'none');
   res.json({ ok: true, refunded: paid });
 });
 
-app.post('/api/bookings/:id/review', auth(), (req, res) => {
-  const b = getBookingFor(req, Number(req.params.id));
+app.post('/api/bookings/:id/review', auth(), async (req, res) => {
+  const b = await getBookingFor(req, Number(req.params.id));
   if (b.renter_id !== req.user.id) fail(403, 'คุณไม่มีสิทธิ์รีวิวการจองนี้');
   if (b.status !== 'completed') fail(400, 'รีวิวได้หลังคืนรถเรียบร้อยแล้ว');
-  if (db.prepare('SELECT 1 FROM reviews WHERE booking_id = ?').get(b.id)) fail(409, 'คุณรีวิวการจองนี้แล้ว');
+  if (await db.get('SELECT 1 FROM reviews WHERE booking_id = ?', b.id)) fail(409, 'คุณรีวิวการจองนี้แล้ว');
   const rating = parseInt(req.body.rating, 10);
   if (!(rating >= 1 && rating <= 5)) fail(400, 'กรุณาให้คะแนน 1–5 ดาว');
-  db.prepare('INSERT INTO reviews(booking_id,car_id,renter_id,rating,comment,created_at) VALUES (?,?,?,?,?,?)')
-    .run(b.id, b.car_id, req.user.id, rating, String(req.body.comment || '').trim().slice(0, 1000), Date.now());
+  try {
+    await db.run('INSERT INTO reviews(booking_id,car_id,renter_id,rating,comment,created_at) VALUES (?,?,?,?,?,?)',
+      b.id, b.car_id, req.user.id, rating, String(req.body.comment || '').trim().slice(0, 1000), Date.now());
+  } catch (e) {
+    if (e.code === 'ER_DUP_ENTRY') fail(409, 'คุณรีวิวการจองนี้แล้ว');
+    throw e;
+  }
   res.json({ ok: true });
 });
 
@@ -404,10 +452,10 @@ function parseCarBody(b) {
   const bool = (v) => (v === '1' || v === 'true' || v === true || v === 'on' ? 1 : 0);
   const num = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   const car = {
-    brand: s(b.brand), model: s(b.model), year: n(b.year), type: s(b.type), seats: n(b.seats) || 5,
+    brand: s(b.brand).slice(0, 100), model: s(b.model).slice(0, 100), year: n(b.year), type: s(b.type), seats: n(b.seats) || 5,
     transmission: b.transmission === 'manual' ? 'manual' : 'auto',
     fuel: ['gasoline', 'diesel', 'hybrid', 'ev'].includes(b.fuel) ? b.fuel : 'gasoline',
-    province: s(b.province), location: s(b.location), lat: num(b.lat), lng: num(b.lng),
+    province: s(b.province), location: s(b.location).slice(0, 255), lat: num(b.lat), lng: num(b.lng),
     daily_price: n(b.daily_price), monthly_price: n(b.monthly_price), deposit: n(b.deposit),
     instant: bool(b.instant), delivery: bool(b.delivery), delivery_fee: n(b.delivery_fee),
     description: s(b.description).slice(0, 2000),
@@ -423,103 +471,92 @@ function parseCarBody(b) {
   return car;
 }
 
-app.get('/api/owner/cars', auth('member'), (req, res) => {
-  const rows = db.prepare(`SELECT c.*,
+app.get('/api/owner/cars', auth('member'), async (req, res) => {
+  const rows = await db.all(`SELECT c.*,
     (SELECT ROUND(AVG(rating),1) FROM reviews r WHERE r.car_id = c.id) AS rating,
     (SELECT COUNT(*) FROM reviews r WHERE r.car_id = c.id) AS review_count,
     (SELECT COUNT(*) FROM bookings b WHERE b.car_id = c.id AND b.status IN ('confirmed','active','completed')) AS trips
-    FROM cars c WHERE c.owner_id = ? ORDER BY c.id DESC`).all(req.user.id);
+    FROM cars c WHERE c.owner_id = ? ORDER BY c.id DESC`, req.user.id);
   res.json({ cars: rows.map(carOut) });
 });
 
-app.post('/api/owner/cars', auth('member'), uploadCar.single('image'), (req, res) => {
-  try {
-    const car = parseCarBody(req.body);
+app.post('/api/owner/cars', auth('member'), upload.single('image'), async (req, res) => {
+  const car = parseCarBody(req.body);
+  const id = await db.tx(async (t) => {
+    const image = await saveFile('car', req.file, t);
     const cols = Object.keys(car);
-    const id = db.prepare(`INSERT INTO cars(owner_id,${cols.join(',')},image,created_at)
-      VALUES (?,${cols.map(() => '?').join(',')},?,?)`)
-      .run(req.user.id, ...Object.values(car), req.file?.filename ?? null, Date.now()).lastInsertRowid;
-    res.json({ id: Number(id) });
-  } catch (e) {
-    removeFile(UP_CARS, req.file?.filename);
-    throw e;
-  }
+    return (await t.run(`INSERT INTO cars(owner_id,${cols.join(',')},image,created_at)
+      VALUES (?,${cols.map(() => '?').join(',')},?,?)`, req.user.id, ...Object.values(car), image, Date.now())).insertId;
+  });
+  res.json({ id: Number(id) });
 });
 
-app.put('/api/owner/cars/:id', auth('member'), uploadCar.single('image'), (req, res) => {
-  try {
-    const existing = db.prepare('SELECT * FROM cars WHERE id = ? AND owner_id = ?').get(Number(req.params.id), req.user.id);
-    if (!existing) fail(404, 'ไม่พบรถคันนี้');
-    const car = parseCarBody(req.body);
-    if (req.file) car.image = req.file.filename;
+app.put('/api/owner/cars/:id', auth('member'), upload.single('image'), async (req, res) => {
+  const existing = await db.get('SELECT * FROM cars WHERE id = ? AND owner_id = ?', Number(req.params.id), req.user.id);
+  if (!existing) fail(404, 'ไม่พบรถคันนี้');
+  const car = parseCarBody(req.body);
+  await db.tx(async (t) => {
+    if (req.file) car.image = await saveFile('car', req.file, t);
     else if (req.body.remove_image === '1') car.image = null;
     if ('image' in car) car.image_credit = null; // รูปใหม่ของเจ้าของรถ ไม่ต้องมีเครดิตภายนอก
     const cols = Object.keys(car);
-    db.prepare(`UPDATE cars SET ${cols.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(car), existing.id);
-    if ('image' in car && existing.image) removeFile(UP_CARS, existing.image);
-    res.json({ ok: true });
-  } catch (e) {
-    removeFile(UP_CARS, req.file?.filename);
-    throw e;
-  }
+    await t.run(`UPDATE cars SET ${cols.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...Object.values(car), existing.id);
+    if ('image' in car && existing.image) await removeFile(existing.image, t);
+  });
+  res.json({ ok: true });
 });
 
-app.post('/api/owner/cars/:id/toggle', auth('member'), (req, res) => {
-  const c = db.prepare('SELECT * FROM cars WHERE id = ? AND owner_id = ?').get(Number(req.params.id), req.user.id);
+app.post('/api/owner/cars/:id/toggle', auth('member'), async (req, res) => {
+  const c = await db.get('SELECT * FROM cars WHERE id = ? AND owner_id = ?', Number(req.params.id), req.user.id);
   if (!c) fail(404, 'ไม่พบรถคันนี้');
-  db.prepare('UPDATE cars SET active = ? WHERE id = ?').run(c.active ? 0 : 1, c.id);
+  await db.run('UPDATE cars SET active = ? WHERE id = ?', c.active ? 0 : 1, c.id);
   res.json({ active: !c.active });
 });
 
-app.get('/api/owner/bookings', auth('member'), (req, res) => {
-  expireHolds();
-  const rows = db.prepare(`SELECT b.*, c.brand, c.model, c.image, c.type, c.location,
+app.get('/api/owner/bookings', auth('member'), async (req, res) => {
+  await expireHolds();
+  const rows = await db.all(`SELECT b.*, c.brand, c.model, c.image, c.type, c.location,
       u.name AS renter_name, u.phone AS renter_phone
     FROM bookings b JOIN cars c ON c.id = b.car_id JOIN users u ON u.id = b.renter_id
     WHERE c.owner_id = ? AND b.status NOT IN ('awaiting_payment','expired')
-    ORDER BY CASE b.status WHEN 'pending' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'active' THEN 2 ELSE 3 END, b.start_date`)
-    .all(req.user.id);
+    ORDER BY CASE b.status WHEN 'pending' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'active' THEN 2 ELSE 3 END, b.start_date`,
+    req.user.id);
   for (const r of rows) if (['cancelled', 'rejected'].includes(r.status)) r.renter_phone = null;
   res.json({ bookings: rows });
 });
 
-app.get('/api/owner/summary', auth('member'), (req, res) => {
-  const id = req.user.id;
-  const one = (sql) => db.prepare(sql).get(id);
-  res.json({
-    cars: one('SELECT COUNT(*) AS n FROM cars WHERE owner_id = ?').n,
-    active_cars: one('SELECT COUNT(*) AS n FROM cars WHERE owner_id = ? AND active = 1').n,
-    pending: one(`SELECT COUNT(*) AS n FROM bookings b JOIN cars c ON c.id=b.car_id WHERE c.owner_id = ? AND b.status='pending'`).n,
-    upcoming: one(`SELECT COUNT(*) AS n FROM bookings b JOIN cars c ON c.id=b.car_id WHERE c.owner_id = ? AND b.status IN ('confirmed','active')`).n,
-    earned: one(`SELECT COALESCE(SUM(owner_payout + deposit_deducted),0) AS n FROM bookings b JOIN cars c ON c.id=b.car_id
-      WHERE c.owner_id = ? AND b.status='completed'`).n,
-    expected: one(`SELECT COALESCE(SUM(owner_payout),0) AS n FROM bookings b JOIN cars c ON c.id=b.car_id
-      WHERE c.owner_id = ? AND b.status IN ('confirmed','active')`).n,
-    commission_rate: getRate(),
-  });
+app.get('/api/owner/summary', auth('member'), async (req, res) => {
+  const s = await db.get(`SELECT
+      (SELECT COUNT(*) FROM cars WHERE owner_id = ?) AS cars,
+      (SELECT COUNT(*) FROM cars WHERE owner_id = ? AND active = 1) AS active_cars,
+      COALESCE(SUM(b.status = 'pending'), 0) AS pending,
+      COALESCE(SUM(b.status IN ('confirmed','active')), 0) AS upcoming,
+      COALESCE(SUM(CASE WHEN b.status = 'completed' THEN b.owner_payout + b.deposit_deducted END), 0) AS earned,
+      COALESCE(SUM(CASE WHEN b.status IN ('confirmed','active') THEN b.owner_payout END), 0) AS expected
+    FROM bookings b JOIN cars c ON c.id = b.car_id WHERE c.owner_id = ?`, req.user.id, req.user.id, req.user.id);
+  res.json({ ...s, commission_rate: await getRate() });
 });
 
-function ownerBooking(req) {
-  const b = getBookingFor(req, Number(req.params.id));
+async function ownerBooking(req) {
+  const b = await getBookingFor(req, Number(req.params.id));
   if (b.owner_id !== req.user.id) fail(403, 'คุณไม่ใช่เจ้าของรถคันนี้');
   return b;
 }
 
-app.post('/api/owner/bookings/:id/:action', auth('member'), (req, res) => {
-  const b = ownerBooking(req);
-  const set = (sql, ...p) => db.prepare(`UPDATE bookings SET ${sql} WHERE id = ?`).run(...p, b.id);
+app.post('/api/owner/bookings/:id/:action', auth('member'), async (req, res) => {
+  const b = await ownerBooking(req);
   switch (req.params.action) {
     case 'approve':
       if (b.status !== 'pending') fail(400, 'อนุมัติได้เฉพาะการจองที่รอยืนยัน');
-      set("status = 'confirmed'");
+      await updateBooking(b, ['pending'], "status = 'confirmed'");
       break;
     case 'reject':
       if (b.status !== 'pending') fail(400, 'ปฏิเสธได้เฉพาะการจองที่รอยืนยัน');
-      set("status = 'rejected', payment_status = 'refunded', deposit_status = 'refunded'");
+      await updateBooking(b, ['pending'], "status = 'rejected', payment_status = 'refunded', deposit_status = 'refunded'");
       break;
     case 'handover':
       if (b.status !== 'confirmed') fail(400, 'ส่งมอบรถได้เฉพาะการจองที่ยืนยันแล้ว');
-      set("status = 'active'");
+      await updateBooking(b, ['confirmed'], "status = 'active'");
       break;
     case 'return': {
       if (b.status !== 'active') fail(400, 'รับรถคืนได้เฉพาะการจองที่กำลังเช่าอยู่');
@@ -527,7 +564,7 @@ app.post('/api/owner/bookings/:id/:action', auth('member'), (req, res) => {
       if (deduct > b.deposit) fail(400, 'จำนวนที่หักต้องไม่เกินเงินมัดจำ');
       const note = String(req.body.note || '').trim().slice(0, 1000);
       if (deduct > 0 && note.length < 3) fail(400, 'กรุณาระบุเหตุผลในการหักเงินมัดจำ');
-      set("status = 'completed', deposit_status = ?, deposit_deducted = ?, return_note = ?",
+      await updateBooking(b, ['active'], "status = 'completed', deposit_status = ?, deposit_deducted = ?, return_note = ?",
         deduct > 0 ? 'deducted' : 'refunded', deduct, note || null);
       break;
     }
@@ -538,61 +575,60 @@ app.post('/api/owner/bookings/:id/:action', auth('member'), (req, res) => {
 });
 
 // ================= ADMIN =================
-app.get('/api/admin/stats', auth('admin'), (req, res) => {
-  const n = (sql) => db.prepare(sql).get().n;
-  res.json({
-    users: n('SELECT COUNT(*) AS n FROM users'),
-    members: n("SELECT COUNT(*) AS n FROM users WHERE role='member'"),
-    owners: n('SELECT COUNT(DISTINCT owner_id) AS n FROM cars'),
-    renters: n('SELECT COUNT(DISTINCT renter_id) AS n FROM bookings'),
-    cars: n('SELECT COUNT(*) AS n FROM cars WHERE active = 1'),
-    pending_licenses: n("SELECT COUNT(*) AS n FROM users WHERE license_status='pending'"),
-    bookings: n("SELECT COUNT(*) AS n FROM bookings WHERE status IN ('confirmed','active','completed')"),
-    gmv: n("SELECT COALESCE(SUM(rental_price + delivery_fee),0) AS n FROM bookings WHERE status IN ('confirmed','active','completed')"),
-    commission: n("SELECT COALESCE(SUM(commission),0) AS n FROM bookings WHERE status IN ('confirmed','active','completed')"),
-    deposits_held: n("SELECT COALESCE(SUM(deposit),0) AS n FROM bookings WHERE deposit_status='held'"),
-    commission_rate: getRate(),
-  });
+app.get('/api/admin/stats', auth('admin'), async (req, res) => {
+  const PAID = "status IN ('confirmed','active','completed')";
+  const s = await db.get(`SELECT
+    (SELECT COUNT(*) FROM users) AS users,
+    (SELECT COUNT(*) FROM users WHERE role = 'member') AS members,
+    (SELECT COUNT(DISTINCT owner_id) FROM cars) AS owners,
+    (SELECT COUNT(DISTINCT renter_id) FROM bookings) AS renters,
+    (SELECT COUNT(*) FROM cars WHERE active = 1) AS cars,
+    (SELECT COUNT(*) FROM users WHERE license_status = 'pending') AS pending_licenses,
+    (SELECT COUNT(*) FROM bookings WHERE ${PAID}) AS bookings,
+    (SELECT COALESCE(SUM(rental_price + delivery_fee), 0) FROM bookings WHERE ${PAID}) AS gmv,
+    (SELECT COALESCE(SUM(commission), 0) FROM bookings WHERE ${PAID}) AS commission,
+    (SELECT COALESCE(SUM(deposit), 0) FROM bookings WHERE deposit_status = 'held') AS deposits_held`);
+  res.json({ ...s, commission_rate: await getRate() });
 });
 
-app.get('/api/admin/users', auth('admin'), (req, res) => {
+app.get('/api/admin/users', auth('admin'), async (req, res) => {
   const where = [], params = [];
   if (req.query.license) { where.push('license_status = ?'); params.push(String(req.query.license)); }
   if (req.query.role) { where.push('role = ?'); params.push(String(req.query.role)); }
-  const rows = db.prepare(`SELECT * FROM users ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY CASE license_status WHEN 'pending' THEN 0 ELSE 1 END, id DESC`).all(...params);
+  const rows = await db.all(`SELECT * FROM users ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY CASE license_status WHEN 'pending' THEN 0 ELSE 1 END, id DESC`, ...params);
   res.json({ users: rows.map(publicUser) });
 });
 
-app.post('/api/admin/users/:id/license', auth('admin'), (req, res) => {
+app.post('/api/admin/users/:id/license', auth('admin'), async (req, res) => {
   const status = req.body.status;
   if (!['approved', 'rejected'].includes(status)) fail(400, 'สถานะไม่ถูกต้อง');
-  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(req.params.id));
+  const u = await db.get('SELECT * FROM users WHERE id = ?', Number(req.params.id));
   if (!u) fail(404, 'ไม่พบผู้ใช้');
   if (!u.license_file) fail(400, 'ผู้ใช้นี้ยังไม่ได้อัปโหลดใบขับขี่');
   const note = String(req.body.note || '').trim().slice(0, 500) || null;
   if (status === 'rejected' && !note) fail(400, 'กรุณาระบุเหตุผลที่ไม่ผ่าน');
-  db.prepare('UPDATE users SET license_status = ?, license_note = ? WHERE id = ?').run(status, note, u.id);
+  await db.run('UPDATE users SET license_status = ?, license_note = ? WHERE id = ?', status, note, u.id);
   res.json({ ok: true });
 });
 
-app.get('/api/admin/bookings', auth('admin'), (req, res) => {
-  expireHolds();
-  const rows = db.prepare(`SELECT b.*, c.brand, c.model, c.province, o.name AS owner_name, r.name AS renter_name
+app.get('/api/admin/bookings', auth('admin'), async (req, res) => {
+  await expireHolds();
+  const rows = await db.all(`SELECT b.*, c.brand, c.model, c.province, o.name AS owner_name, r.name AS renter_name
     FROM bookings b JOIN cars c ON c.id = b.car_id JOIN users o ON o.id = c.owner_id JOIN users r ON r.id = b.renter_id
-    ORDER BY b.created_at DESC LIMIT 300`).all();
+    ORDER BY b.created_at DESC LIMIT 300`);
   res.json({ bookings: rows });
 });
 
-app.put('/api/admin/settings', auth('admin'), (req, res) => {
+app.put('/api/admin/settings', auth('admin'), async (req, res) => {
   const rate = Number(req.body.commission_rate);
   if (!(rate >= 0 && rate <= 50)) fail(400, 'ค่าคอมมิชชันต้องอยู่ระหว่าง 0–50%');
-  db.prepare("UPDATE settings SET value = ? WHERE key = 'commission_rate'").run(String(rate));
+  await db.run("UPDATE settings SET `value` = ? WHERE `key` = 'commission_rate'", String(rate));
   res.json({ commission_rate: rate });
 });
 
 // ================= STATIC & ERRORS =================
-app.use('/uploads/cars', express.static(UP_CARS, { maxAge: '7d' }));
+// บน Vercel ไฟล์ใน public/ ถูกเสิร์ฟจาก CDN โดยตรง ; บรรทัดนี้ใช้ตอนรันในเครื่อง
 app.use(express.static(path.join(ROOT, 'public')));
 app.use('/api', (req, res) => res.status(404).json({ error: 'ไม่พบ API นี้' }));
 
@@ -600,12 +636,18 @@ app.use((err, req, res, next) => {
   void next;
   if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
   if (err instanceof multer.MulterError)
-    return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'ไฟล์ต้องมีขนาดไม่เกิน 5MB' : 'อัปโหลดไฟล์ไม่สำเร็จ' });
+    return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? `ไฟล์ต้องมีขนาดไม่เกิน ${MAX_UPLOAD_MB}MB` : 'อัปโหลดไฟล์ไม่สำเร็จ' });
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'ข้อมูลไม่ถูกต้อง' });
   console.error(err);
   res.status(500).json({ error: 'เกิดข้อผิดพลาดในระบบ กรุณาลองใหม่' });
 });
 
-app.listen(PORT, () => {
-  console.log(`\n  🚗 RodPrompt พร้อมใช้งานที่  http://localhost:${PORT}\n`);
-});
+// Vercel เรียกใช้ app ที่ export ไว้เอง ; ในเครื่องเปิดเซิร์ฟเวอร์ตามปกติ
+if (!process.env.VERCEL) {
+  initDb().then(
+    () => app.listen(PORT, () => console.log(`\n  🚗 RodPrompt พร้อมใช้งานที่  http://localhost:${PORT}\n`)),
+    (e) => { console.error('[db] เชื่อมต่อ TiDB ไม่สำเร็จ:', e.message); process.exit(1); },
+  );
+}
+
+export default app;

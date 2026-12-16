@@ -2,25 +2,39 @@
 
 แพลตฟอร์มรวมรถเช่าทั่วไทยแบบ Peer-to-Peer ที่เชื่อม "เจ้าของรถท้องถิ่น" กับ "ผู้เดินทางที่ต้องการรถด่วน"
 
-## วิธีรัน
-ต้องใช้ Node.js เวอร์ชัน 22.13 ขึ้นไป
+## ฐานข้อมูล: TiDB
+ข้อมูลทั้งหมดอยู่บน TiDB (เข้ากันได้กับ MySQL 8) รวมถึงรูปรถและรูปใบขับขี่ที่ผู้ใช้อัปโหลด (ตาราง `files`)
+ตอนเริ่มทำงานครั้งแรก ระบบสร้าง database `rodprompt` ตาราง และข้อมูลตัวอย่างให้เอง ไม่ต้องรัน SQL ด้วยมือ
+
+ค่าการเชื่อมต่อดูได้ที่ TiDB Cloud > Cluster > **Connect** แล้วใส่ใน environment variables ดังนี้ (ตัวอย่างอยู่ใน `.env.example`)
+
+| ตัวแปร | ค่า |
+|---|---|
+| `TIDB_HOST` | เช่น `gateway01.ap-southeast-1.prod.aws.tidbcloud.com` |
+| `TIDB_PORT` | `4000` |
+| `TIDB_USER` | เช่น `xxxxxxxx.root` |
+| `TIDB_PASSWORD` | รหัสผ่านของ cluster |
+| `TIDB_DATABASE` | ไม่บังคับ ค่าเริ่มต้นคือ `rodprompt` |
+
+ใช้ `DATABASE_URL=mysql://user:pass@host:4000/rodprompt` บรรทัดเดียวแทนก็ได้ การเชื่อมต่อกับ TiDB Cloud ใช้ TLS อัตโนมัติ
+
+## วิธีรันในเครื่อง
+ต้องใช้ Node.js 22 ขึ้นไป
 
 ```bash
 npm install
-npm start          # เปิด http://localhost:3000
-npm run reset-db   # ล้างฐานข้อมูลกลับเป็นข้อมูลตัวอย่าง (ต้องหยุดเซิร์ฟเวอร์ก่อน)
+cp .env.example .env   # แล้วใส่ค่าการเชื่อมต่อ TiDB
+npm start              # เปิด http://localhost:3000
+npm run reset-db       # ล้างฐานข้อมูลบน TiDB กลับเป็นข้อมูลตัวอย่าง (ลบข้อมูลและรูปที่อัปโหลดทั้งหมด)
 ```
 
-## Deploy บน Render
-โปรเจกต์มี `render.yaml` (Render Blueprint) พร้อมแล้ว
-1. เข้า https://dashboard.render.com แล้วเลือก **New > Blueprint**
-2. เชื่อมบัญชี GitHub และเลือก repo นี้ แล้วกด **Apply**
-3. รอให้ build เสร็จประมาณ 2–3 นาที จะได้ลิงก์รูปแบบ `https://rodprompt-xxxx.onrender.com`
-4. ดูรหัสผ่านแอดมินได้ที่ service > **Environment** > `ADMIN_PASSWORD` (Render สุ่มให้) แล้วล็อกอินด้วยชื่อผู้ใช้ `admin`
+## Deploy บน Vercel
+1. เข้า https://vercel.com/new แล้ว Import repo นี้จาก GitHub (Vercel รู้จัก Express เอง ไม่ต้องตั้ง build command)
+2. ก่อนกด Deploy เปิด **Environment Variables** แล้วใส่ `TIDB_HOST`, `TIDB_PORT`, `TIDB_USER`, `TIDB_PASSWORD` (และ `ADMIN_PASSWORD` ถ้าต้องการเปลี่ยนรหัสแอดมิน)
+3. กด **Deploy** รอประมาณ 1 นาที จะได้ลิงก์รูปแบบ `https://<ชื่อโปรเจกต์>.vercel.app`
+4. `vercel.json` ตั้ง region ของ function ให้อยู่ใกล้ TiDB cluster ถ้า cluster อยู่ region อื่น ให้แก้ `regions` ให้ตรงกัน เพื่อให้เว็บตอบเร็ว
 
-ตัวแปรที่ใช้: `NODE_ENV=production` (เปิด cookie แบบ secure), `ADMIN_PASSWORD`, `PORT` (Render ตั้งให้เอง), `DATA_DIR` และ `UPLOAD_DIR` (ไม่บังคับ ใช้ชี้ไปที่ persistent disk)
-
-**แพ็กเกจฟรี:** ฐานข้อมูลและรูปที่อัปโหลดจะรีเซ็ตเมื่อ deploy ใหม่หรือเซิร์ฟเวอร์รีสตาร์ต แต่ระบบสร้างข้อมูลตัวอย่างกลับมาเองทุกครั้ง และเซิร์ฟเวอร์จะหลับเมื่อไม่มีคนใช้ 15 นาที ถ้าต้องการเก็บข้อมูลถาวร ให้เปลี่ยนเป็นแพ็กเกจ Starter แล้วเปิดส่วน `disk` ใน `render.yaml`
+ข้อจำกัดบน Vercel: อัปโหลดรูปได้ไม่เกิน 4MB ต่อไฟล์ และตัวนับการล็อกอินผิด (10 ครั้ง/15 นาที) นับแยกในแต่ละ instance
 
 ## บัญชีทดลอง
 มีบัญชี 2 แบบ คือ **สมาชิก** ที่ใช้บัญชีเดียวได้ทั้งจองรถ (เมนู "การจองของฉัน") และปล่อยเช่ารถ (เมนู "ปล่อยเช่ารถ") และ **แอดมิน**
@@ -50,12 +64,13 @@ npm run reset-db   # ล้างฐานข้อมูลกลับเป�
 
 ## โครงสร้าง
 ```
-server.js        Express API ทั้งหมด
-db.js            สร้างตาราง SQLite + ข้อมูลตัวอย่าง (data/rentcar.db)
+server.js        Express API ทั้งหมด (export app ให้ Vercel)
+db.js            เชื่อมต่อ TiDB, สร้างตาราง + ข้อมูลตัวอย่าง
+reset-db.js      ล้างฐานข้อมูลกลับเป็นข้อมูลตัวอย่าง
+seed-credits.js  เครดิตรูปรถตัวอย่าง 12 คัน
 util.js          hash รหัสผ่าน, ฟังก์ชันวันที่, คำนวณระยะทาง
-public/          หน้าเว็บ (index.html, app.js, style.css)
-uploads/         รูปรถ และรูปใบขับขี่ (ใบขับขี่ดูได้เฉพาะเจ้าของบัญชีและแอดมิน)
-seed-images/     รูปรถตัวอย่าง 12 คัน + credits.json (ระบบคัดลอกเข้า uploads/cars ให้อัตโนมัติตอนเริ่มครั้งแรก)
+public/          หน้าเว็บ (index.html, app.js, style.css) และรูปรถตัวอย่างใน public/img/cars/
+vercel.json      ตั้งค่า Vercel (region ของ function)
 ```
 
 ## ภาษาและหน้าตา
@@ -66,10 +81,9 @@ seed-images/     รูปรถตัวอย่าง 12 คัน + credits.
 
 ## เครดิตรูปภาพ
 รูปรถตัวอย่างทั้ง 12 คันมาจาก Wikimedia Commons ใช้ตามสัญญาอนุญาต CC BY-SA 4.0
-ชื่อผู้ถ่ายและลิงก์ต้นฉบับอยู่ใน `seed-images/credits.json` และแสดงบนเว็บที่หน้ารถแต่ละคันและหน้า "เครดิตรูปภาพ" (`#/credits`)
+ชื่อผู้ถ่ายและลิงก์ต้นฉบับอยู่ใน `seed-credits.js` และแสดงบนเว็บที่หน้ารถแต่ละคันและหน้า "เครดิตรูปภาพ" (`#/credits`)
 ถ้านำเว็บไปใช้จริง ควรแทนรูปเหล่านี้ด้วยรูปรถจริงของเจ้าของรถแต่ละคัน
 
 ## สิ่งที่ต้องทำเพิ่มก่อนใช้งานจริง
 - เชื่อม Payment Gateway จริง (Omise, 2C2P, GB Prime Pay)
 - ส่งอีเมล/SMS/LINE แจ้งเตือนสถานะการจอง
-- ใช้ HTTPS และ deploy บนเซิร์ฟเวอร์

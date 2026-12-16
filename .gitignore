@@ -1,13 +1,17 @@
 # dependencies
 node_modules/
 
-# runtime data: database, sessions, uploaded car photos and driving licences
+# local data from the old SQLite version
 data/
 uploads/
+
+# vercel
+.vercel
 
 # local env and logs
 .env
 .env.*
+!.env.example
 *.log
 npm-debug.log*
 

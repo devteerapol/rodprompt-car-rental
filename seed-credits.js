@@ -1,4 +1,5 @@
-{
+// เครดิตรูปรถตัวอย่าง (Wikimedia Commons) ; key = id ของรถตัวอย่าง, ไฟล์รูปอยู่ใน public/img/cars/
+export const SEED_CREDITS = {
   "1": {
     "file": "seed-car-1.jpg",
     "title": "2022 Toyota Yaris ATIV 1.2 Premium Luxury.jpg",
@@ -95,4 +96,4 @@
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
     "source": "https://commons.wikimedia.org/wiki/File:2020_Isuzu_D-Max_X-Series_Hi-Lander_4-Door_1.9_Ddi.jpg"
   }
-}
+};
