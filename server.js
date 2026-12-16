@@ -2,6 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { db, initDb } from './db.js';
 import { hashPassword, verifyPassword, todayStr, addDays, diffDays, isDate, distanceKm } from './util.js';
 import { PROVINCES, PROVINCE_INFO } from './public/provinces.js';
@@ -628,8 +629,11 @@ app.put('/api/admin/settings', auth('admin'), async (req, res) => {
 });
 
 // ================= STATIC & ERRORS =================
-// บน Vercel ไฟล์ใน public/ ถูกเสิร์ฟจาก CDN โดยตรง ; บรรทัดนี้ใช้ตอนรันในเครื่อง
-app.use(express.static(path.join(ROOT, 'public')));
+// บน Vercel ไฟล์ใน public/ ถูกเสิร์ฟจาก CDN โดยตรง แต่คำขอ "/" มาถึง Express
+// ส่ง index.html ถ้ามีไฟล์ใน function ไม่อย่างนั้นส่งต่อไปที่ /index.html บน CDN
+const INDEX_HTML = fileURLToPath(new URL('./public/index.html', import.meta.url));
+app.get('/', (req, res) => res.sendFile(INDEX_HTML, (err) => { if (err && !res.headersSent) res.redirect(302, '/index.html'); }));
+app.use(express.static(path.join(ROOT, 'public'))); // ใช้ตอนรันในเครื่อง
 app.use('/api', (req, res) => res.status(404).json({ error: 'ไม่พบ API นี้' }));
 
 app.use((err, req, res, next) => {
